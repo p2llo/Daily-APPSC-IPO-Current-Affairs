@@ -1,6 +1,7 @@
 import html
 import os
 import re
+import time
 from datetime import datetime, timedelta, timezone
 import feedparser
 import requests
@@ -10,8 +11,12 @@ BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 
-# Free-tier models (falls back automatically if one is rate-limited)
-MODELS = ["gemini-4-hydrogen", "gemini-3.8-flash"]
+# Free-tier models ordered from highest quality to highest availability
+MODELS = [
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
+]
 
 FEEDS = [
     (
@@ -21,7 +26,7 @@ FEEDS = [
     ),
     (
         "PIB Official Releases",
-        "https://pib.gov.in/RssMain.aspx?ModId=6&Lang=1&Regid=3",
+        "https://news.google.com/rss/search?q=site:pib.gov.in+when:2d&hl=en-IN&gl=IN&ceid=IN:en",
         6,
     ),
     (
@@ -47,7 +52,12 @@ FEEDS = [
 ]
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (compatible; APPSC-IPO-StudyBot/1.0)"
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
 }
 
 
@@ -59,7 +69,7 @@ def clean_html(raw_text: str) -> str:
 
 
 def collect_news_context() -> str:
-    """Fetch today's headlines and summaries from official RSS feeds."""
+    """Fetch today's headlines and summaries from RSS feeds."""
     sections = []
     for category, url, limit in FEEDS:
         try:
@@ -73,6 +83,9 @@ def collect_news_context() -> str:
                 summary = clean_html(
                     entry.get("summary", "") or entry.get("description", "")
                 )
+                # Avoid repeating Google News HTML wrapper if it duplicates the title
+                if summary.startswith(title[:40]):
+                    summary = ""
                 if title and title not in seen:
                     seen.add(title)
                     snippet = f" — {summary[:350]}" if summary else ""
@@ -88,7 +101,7 @@ def collect_news_context() -> str:
 
 
 def generate_appsc_notes(news_context: str, today_str: str) -> str:
-    """Use Gemini API to turn raw news into direct APPSC IPO exam notes + MCQs."""
+    """Generate APPSC IPO exam notes + MCQs with retries across free-tier models."""
     client = genai.Client(api_key=GEMINI_API_KEY)
 
     system_instruction = (
@@ -132,22 +145,49 @@ RAW NEWS ITEMS:
 {news_context}
 """
 
+    retry_waits = [15, 30, 0]  # 3 full passes across all models
     last_error = None
-    for model_id in MODELS:
-        try:
-            interaction = client.interactions.create(
-                model=model_id,
-                system_instruction=system_instruction,
-                input=prompt,
-            )
-            if interaction.output_text:
-                print(f"Generated digest using {model_id}")
-                return interaction.output_text.strip()
-        except Exception as exc:
-            print(f"Model {model_id} failed: {exc}")
-            last_error = exc
 
-    raise RuntimeError(f"All Gemini models failed: {last_error}")
+    for attempt, wait_seconds in enumerate(retry_waits, start=1):
+        for model_id in MODELS:
+            try:
+                interaction = client.interactions.create(
+                    model=model_id,
+                    system_instruction=system_instruction,
+                    input=prompt,
+                    generation_config={"thinking_level": "low"},
+                )
+                if interaction.output_text:
+                    print(f"Generated digest using {model_id} (attempt {attempt})")
+                    return interaction.output_text.strip()
+            except Exception as exc:
+                print(f"Attempt {attempt} — {model_id} failed: {exc}")
+                last_error = exc
+
+        if wait_seconds > 0:
+            print(f"All models busy; retrying in {wait_seconds}s...")
+            time.sleep(wait_seconds)
+
+    print(f"Warning: all Gemini retries exhausted ({last_error}). Sending raw fallback.")
+    return build_fallback_digest(news_context, today_str)
+
+
+def build_fallback_digest(news_context: str, today_str: str) -> str:
+    """Deliver raw headlines if Gemini API is completely unavailable."""
+    cleaned = news_context.replace("### ", "**").replace("\n- ", "\n• ")
+    # Close bold headers on section lines
+    lines = []
+    for line in cleaned.split("\n"):
+        if line.startswith("**") and not line.endswith("**"):
+            lines.append(f"{line}**")
+        else:
+            lines.append(line)
+    body = "\n".join(lines)[:3600]
+    return (
+        f"📘 **APPSC IPO Daily Current Affairs — {today_str}**\n\n"
+        f"⚠️ Gemini API is temporarily overloaded, so here are today's raw news highlights:\n\n"
+        f"{body}"
+    )
 
 
 def markdown_to_telegram_html(text: str) -> str:
